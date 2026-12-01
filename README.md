@@ -63,6 +63,9 @@ the defaults:
 ```
 
 - `living_docs`: the files that must cite each accepted ADR. Each one must exist.
+- `adr_dir` and `living_docs` are relative to the repository root and must stay inside it: no
+  absolute path, no `..`, no symlink leading out. In the ADR folder only regular `.md` files are
+  read.
 - `statuses`: must hold `Accepted`. Any word besides the three above, such as `Deprecated`, is a
   retired status written `Deprecated (YYYY-MM-DD).`: it is not cited in living docs and, once on
   the base branch, does not change.
