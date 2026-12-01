@@ -1,0 +1,38 @@
+name: adr
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checker at the ref the caller pinned
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha || 'job.workflow_sha is empty' }}
+          path: .repo-checks
+          sparse-checkout: check-adr.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Decision records
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            python3 .repo-checks/check-adr.py "origin/$BASE"
+          else
+            python3 .repo-checks/check-adr.py
+          fi
