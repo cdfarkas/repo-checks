@@ -19,10 +19,17 @@ Run it from the repository root.
 
 The template, ADR 0000, is exempt from rules 3 to 6. Without the ADR folder, rules 1 to 5 pass.
 
+With legacy_before set, the ADRs numbered below it predate the rules: rules 1 to 5 skip them (their
+number comes from the first four digits of the file name), a living doc may cite them whatever their
+status, and the numbers from legacy_before up run without gaps. Rule 6 still applies: a legacy ADR
+on the base is not deleted or renamed, only its Status section may change, and no new file is
+numbered below legacy_before.
+
 Config, optional, in .github/adr-check.json (every key optional, these are the defaults):
   {"adr_dir": "docs/adr",
    "living_docs": ["CLAUDE.md", "README.md", "agents/README.md", "docs/how-these-skills-are-built.md"],
-   "statuses": ["Proposed", "Accepted", "Superseded"]}
+   "statuses": ["Proposed", "Accepted", "Superseded"],
+   "legacy_before": 0}
 Paths stay inside the repository (relative, no "..") and each living doc must exist. Only regular
 .md files of the ADR folder are read. A status other than these three is a retired one, like "Deprecated".
 
@@ -46,10 +53,12 @@ DEFAULTS = {
     "adr_dir": "docs/adr",
     "living_docs": ["CLAUDE.md", "README.md", "agents/README.md", "docs/how-these-skills-are-built.md"],
     "statuses": ["Proposed", "Accepted", "Superseded"],
+    "legacy_before": 0,
 }
 TEMPLATE = "0000"
 SECTIONS = ("Status", "Context", "Decision", "Consequences")
 NAME = re.compile(r"([0-9]{4})-[a-z0-9]+(?:-[a-z0-9]+)*\.md")
+NUMBER = re.compile(r"[0-9]{4}(?![0-9])")
 CITATION = re.compile(r"\bADR[ -](\d{4})\b")
 
 
@@ -84,6 +93,8 @@ def load_config(path: str = CONFIG) -> dict:
     statuses = config["statuses"]
     if not isinstance(statuses, list) or "Accepted" not in statuses or not all(isinstance(s, str) and re.fullmatch("[A-Z][a-z]+", s) for s in statuses):
         raise ValueError(f'{path}: statuses must be a list of capitalised words that holds "Accepted"')
+    if type(config["legacy_before"]) is not int or config["legacy_before"] < 0:
+        raise ValueError(f"{path}: legacy_before must be an ADR number, a whole number (0 for none)")
     for entry in [config["adr_dir"], *config["living_docs"]]:
         if not inside_repo(entry):
             raise ValueError(f"{path}: {entry!r} must be a relative path inside the repository, without '..'")
@@ -93,6 +104,10 @@ def load_config(path: str = CONFIG) -> dict:
 def inside_repo(path: str) -> bool:
     root = Path.cwd().resolve()
     return not Path(path).is_absolute() and ".." not in Path(path).parts and (root / path).resolve().is_relative_to(root)
+
+
+def is_legacy(name: str, legacy_before: int) -> bool:
+    return bool(NUMBER.match(name)) and int(name[:4]) < legacy_before
 
 
 def git(*args: str) -> str:
@@ -129,11 +144,15 @@ def settled(status: str, pattern: re.Pattern[str]) -> bool:
     return status != "Proposed" and valid_status(status, pattern)
 
 
-def check_adrs(files: dict[str, str], living: dict[str, str], pattern: re.Pattern[str] = STATUS, adr_dir: str = DEFAULTS["adr_dir"]) -> list[str]:
+def check_adrs(files: dict[str, str], living: dict[str, str], pattern: re.Pattern[str] = STATUS, adr_dir: str = DEFAULTS["adr_dir"],
+               legacy_before: int = 0) -> list[str]:
     """Rules 1 to 5."""
     errors: list[str] = []
     adrs: dict[str, tuple[str, str]] = {}
+    legacy = {name[:4] for name in files if is_legacy(name, legacy_before)}
     for name, text in sorted(files.items()):
+        if is_legacy(name, legacy_before):
+            continue
         named = NAME.fullmatch(name)
         if not named:
             errors.append(f"{name}: the name must be NNNN-short-title.md")
@@ -151,8 +170,10 @@ def check_adrs(files: dict[str, str], living: dict[str, str], pattern: re.Patter
             errors.append(f"{name}: invalid status {status!r}")
         adrs[number] = (name, status)
 
-    if sorted(adrs) != [f"{i:04}" for i in range(len(adrs) or 1)]:
-        errors.append(f"{adr_dir}: numbers must run from {TEMPLATE} without gaps, found: {', '.join(sorted(adrs)) or 'none'}")
+    if sorted(adrs) != [f"{i:04}" for i in range(legacy_before, legacy_before + len(adrs))] or not (adrs or legacy):
+        errors.append(f"{adr_dir}: numbers must run from {legacy_before:04} without gaps, found: {', '.join(sorted(adrs)) or 'none'}")
+    if legacy_before and f"{legacy_before - 1:04}" not in legacy:
+        errors.append(f"{CONFIG}: legacy_before is {legacy_before}, but ADR {legacy_before - 1:04} does not exist")
 
     cited = {number for text in living.values() for number in CITATION.findall(text)}
     for number, (name, status) in adrs.items():
@@ -176,7 +197,7 @@ def check_adrs(files: dict[str, str], living: dict[str, str], pattern: re.Patter
                 errors.append(f"{by_name}: must cite ADR {number}, which it supersedes")
 
     for doc, text in living.items():
-        for number in sorted(set(CITATION.findall(text)) - {TEMPLATE}):
+        for number in sorted(set(CITATION.findall(text)) - {TEMPLATE} - legacy):
             if number not in adrs:
                 errors.append(f"{doc}: cites ADR {number}, which does not exist")
             elif not adrs[number][1].startswith("Accepted"):
@@ -184,17 +205,25 @@ def check_adrs(files: dict[str, str], living: dict[str, str], pattern: re.Patter
     return errors
 
 
-def check_base(base: dict[str, str], files: dict[str, str], pattern: re.Pattern[str] = STATUS) -> list[str]:
+def check_base(base: dict[str, str], files: dict[str, str], pattern: re.Pattern[str] = STATUS, legacy_before: int = 0) -> list[str]:
     """Rule 6."""
     errors: list[str] = []
+    for name in sorted(set(files) - set(base)):
+        if is_legacy(name, legacy_before) and not name.startswith(TEMPLATE):
+            errors.append(f"{name}: new, it cannot be numbered below legacy_before {legacy_before}")
     for name, before in sorted(base.items()):
         status, body = split_status(before)
-        if name.startswith(TEMPLATE) or not settled(status, pattern):
+        old = is_legacy(name, legacy_before)
+        if name.startswith(TEMPLATE) or not (old or settled(status, pattern)):
             continue
         if name not in files:
-            errors.append(f"{name}: settled on the base (not Proposed), it cannot be deleted or renamed")
+            errors.append(f"{name}: {'legacy' if old else 'settled'} on the base{'' if old else ' (not Proposed)'}, it cannot be deleted or renamed")
             continue
         new_status, new_body = split_status(files[name])
+        if old:
+            if new_body != body:
+                errors.append(f"{name}: legacy on the base, nothing outside its Status section can change")
+            continue
         if not status.startswith("Accepted"):
             if to_lines(files[name]) != to_lines(before):
                 errors.append(f"{name}: {status.split(' (')[0]} on the base, it cannot change")
@@ -222,8 +251,8 @@ def self_test() -> int:
         if not (errors == [] if message is None else len(errors) == 1 and message in errors[0]):
             failures.append(f"{label}: expected {message or 'no error'!r}, got {errors}")
 
-    def check(label: str, message: str | None, files: dict[str, str], living: str = "", pattern: re.Pattern[str] = STATUS) -> None:
-        expect(label, check_adrs({"0000-template.md": adr("0000", "Any"), **files}, {"CLAUDE.md": living}, pattern), message)
+    def check(label: str, message: str | None, files: dict[str, str], living: str = "", pattern: re.Pattern[str] = STATUS, legacy: int = 0) -> None:
+        expect(label, check_adrs({"0000-template.md": adr("0000", "Any"), **files}, {"CLAUDE.md": living}, pattern, legacy_before=legacy), message)
 
     a, b = "0001-a.md", "0002-b.md"
     proposed, accepted = adr("0001", "Proposed"), adr("0001", "Accepted (2026-11-25).")
@@ -270,8 +299,20 @@ def self_test() -> int:
     check("5 cites a superseded one", "cites ADR 0001, which is not accepted", {a: superseded, b: newer}, "ADR 0001 ADR 0002")
     check("5 cites a retired one", "cites ADR 0001, which is not accepted", {a: deprecated}, "ADR 0001", with_deprecated)
 
-    def change(label: str, message: str | None, before: str, files: dict[str, str], pattern: re.Pattern[str] = STATUS) -> None:
-        expect(label, check_base({"0000-template.md": accepted, a: before}, files, pattern), message)
+    free = adr("0001", "Proposed — amended in part by ADR 0002.")
+    check("legacy free-text status", None, {a: free}, "", legacy=2)
+    check("legacy no title nor sections", None, {"0001_Old Notes.md": "free text\n"}, "", legacy=2)
+    check("legacy accepted not cited", None, {a: accepted}, "", legacy=2)
+    check("legacy cited whatever its status", None, {a: proposed, b: adr("0002", "Proposed")}, "ADR 0001", legacy=2)
+    check("legacy superseded cited", None, {a: superseded, b: newer}, "ADR 0001 ADR 0002", legacy=2)
+    check("legacy gap allowed, missing one cited", "cites ADR 0001, which does not exist", {b: free.replace("0001", "0002")}, "ADR 0001", legacy=3)
+    check("legacy cutoff bad status", "0002-b.md: invalid status 'Accepted'", {a: free, b: adr("0002", "Accepted")}, "ADR 0002", legacy=2)
+    check("legacy superseded by an uncited new one", "0002-b.md: accepted but cited in no living doc", {a: superseded, b: newer}, "", legacy=2)
+    check("legacy gap after the cutoff", "must run from 0002 without gaps, found: 0003", {a: free, "0003-c.md": adr("0003", "Proposed")}, "", legacy=2)
+    check("legacy cutoff past the last ADR", "legacy_before is 3, but ADR 0002 does not exist", {a: free}, "", legacy=3)
+
+    def change(label: str, message: str | None, before: str, files: dict[str, str], pattern: re.Pattern[str] = STATUS, legacy: int = 0) -> None:
+        expect(label, check_base({"0000-template.md": accepted, a: before}, files, pattern, legacy), message)
 
     change("6 ok unchanged with CRLF", None, accepted, {a: accepted.replace("\n", "\r\n")})
     change("6 ok superseded", None, accepted, {a: superseded, b: newer})
@@ -290,6 +331,11 @@ def self_test() -> int:
     change("6 superseded then accepted", "it cannot change", superseded, {a: accepted})
     change("6 superseded then deleted", "cannot be deleted or renamed", superseded, {})
     change("6 retired then accepted", "Deprecated on the base, it cannot change", deprecated, {a: accepted}, with_deprecated)
+    change("6 legacy status changed", None, free, {a: superseded, b: newer}, legacy=2)
+    change("6 legacy template edited", None, free, {"0000-template.md": proposed, a: free}, legacy=2)
+    change("6 legacy body edited", "0001-a.md: legacy on the base, nothing outside its Status section can change", free, {a: free + "more\n"}, legacy=2)
+    change("6 legacy deleted", "0001-a.md: legacy on the base, it cannot be deleted or renamed", proposed, {}, legacy=2)
+    change("6 new file below the cutoff", "0001-c.md: new, it cannot be numbered below legacy_before 2", free, {a: free, "0001-c.md": free}, legacy=2)
 
     def run_in(label: str, expected: int, tree: dict[str, str], links: dict[str, str] | None = None, base: bool = False, output: str | None = None) -> None:
         cwd = os.getcwd()
@@ -324,7 +370,14 @@ def self_test() -> int:
     run_in("run no ADR folder, no living doc", 0, config(living_docs=["missing.md"]))
     run_in("run default living docs missing", 1, template)
     run_in("run configured folder and living doc", 0, {**config(adr_dir="adr", living_docs=["README.md"]),
-                                                       "adr/0000-template.md": adr("0000", "Any"), "adr/0001-a.md": accepted, "README.md": "ADR 0001"})
+                                                       "adr/0000-template.md": adr("0000", "Any"), "adr/0001-a.md": accepted, "README.md": "ADR 0001"},
+           output="decisions ok: 1 ADR(s)")
+    run_in("run legacy", 0, {**config(living_docs=["README.md"], legacy_before=2), **template, "docs/adr/0001-a.md": free,
+                             "docs/adr/0002-b.md": adr("0002", "Accepted (2026-11-26)."), "README.md": "ADR 0001 ADR 0002"},
+           output="decisions ok: 2 ADR(s), 1 of them legacy (below ADR 0002) and skipped")
+    run_in("run legacy explicit 0", 1, {**config(living_docs=["README.md"], legacy_before=0), **template, "docs/adr/0001-a.md": free, "README.md": ""})
+    for bad in (-1, "2", 1.5, True, None):
+        run_in(f"run legacy_before {bad!r}", 2, config(legacy_before=bad))
     run_in("run accepted not cited", 1, {**config(living_docs=["README.md"]), **template, "docs/adr/0001-a.md": accepted, "README.md": ""})
     run_in("run configured retired status", 0, {**config(living_docs=["README.md"], statuses=["Accepted", "Deprecated"]),
                                                 **template, "docs/adr/0001-a.md": deprecated, "README.md": ""})
@@ -360,7 +413,7 @@ def run(args: list[str]) -> int:
     except ValueError as e:
         print(f"::error::bad config {e}")
         return 2
-    pattern, adr_dir = status_pattern(config["statuses"]), config["adr_dir"]
+    pattern, adr_dir, legacy_before = status_pattern(config["statuses"]), config["adr_dir"], config["legacy_before"]
     present = Path(adr_dir).is_dir()
     files: dict[str, str] = {}
     errors: list[str] = []
@@ -371,10 +424,10 @@ def run(args: list[str]) -> int:
         except (OSError, UnicodeDecodeError) as e:
             print(f"::error::cannot read the ADRs or the living docs: {e}")
             return 1
-        errors = check_adrs(files, living, pattern, adr_dir)
+        errors = check_adrs(files, living, pattern, adr_dir, legacy_before)
     if args:
         try:
-            errors += check_base(read_base(args[0], adr_dir), files, pattern)
+            errors += check_base(read_base(args[0], adr_dir), files, pattern, legacy_before)
         except subprocess.CalledProcessError as e:
             print(f"::error::cannot read base ref {args[0]!r}: {e.stderr.strip() or 'no merge base with HEAD'}")
             return 2
@@ -383,6 +436,9 @@ def run(args: list[str]) -> int:
     if errors:
         return 1
     found = f"{len(files) - 1} ADR(s)" if present else f"no {adr_dir} folder, nothing to check"
+    if present and legacy_before:
+        skipped = sum(is_legacy(name, legacy_before) and not name.startswith(TEMPLATE) for name in files)
+        found += f", {skipped} of them legacy (below ADR {legacy_before:04}) and skipped"
     print(f"decisions ok: {found}" + (", and the base ones are kept" if args and present else ""))
     return 0
 
