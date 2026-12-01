@@ -23,7 +23,8 @@ Config, optional, in .github/adr-check.json (every key optional, these are the d
   {"adr_dir": "docs/adr",
    "living_docs": ["CLAUDE.md", "README.md", "agents/README.md", "docs/how-these-skills-are-built.md"],
    "statuses": ["Proposed", "Accepted", "Superseded"]}
-Each living doc must exist. A status other than these three is a retired one, like "Deprecated".
+Paths stay inside the repository (relative, no "..") and each living doc must exist. Only regular
+.md files of the ADR folder are read. A status other than these three is a retired one, like "Deprecated".
 
 Exit codes: 0 ok, 1 a rule is broken or a file cannot be read, 2 bad usage, config or base ref.
 """
@@ -83,7 +84,15 @@ def load_config(path: str = CONFIG) -> dict:
     statuses = config["statuses"]
     if not isinstance(statuses, list) or "Accepted" not in statuses or not all(isinstance(s, str) and re.fullmatch("[A-Z][a-z]+", s) for s in statuses):
         raise ValueError(f'{path}: statuses must be a list of capitalised words that holds "Accepted"')
+    for entry in [config["adr_dir"], *config["living_docs"]]:
+        if not inside_repo(entry):
+            raise ValueError(f"{path}: {entry!r} must be a relative path inside the repository, without '..'")
     return config
+
+
+def inside_repo(path: str) -> bool:
+    root = Path.cwd().resolve()
+    return not Path(path).is_absolute() and ".." not in Path(path).parts and (root / path).resolve().is_relative_to(root)
 
 
 def git(*args: str) -> str:
@@ -199,7 +208,7 @@ def check_base(base: dict[str, str], files: dict[str, str], pattern: re.Pattern[
 
 def read_base(ref: str, adr_dir: str) -> dict[str, str]:
     mb = git("merge-base", ref, "HEAD").strip()
-    paths = [p for p in git("ls-tree", "-z", "--name-only", mb, f"{adr_dir}/").split("\0") if p]
+    paths = [p for p in git("ls-tree", "-z", "--name-only", mb, "--", f"{adr_dir}/").split("\0") if p]
     return {Path(p).name: git("show", f"{mb}:{p}") for p in paths}
 
 
@@ -282,20 +291,30 @@ def self_test() -> int:
     change("6 superseded then deleted", "cannot be deleted or renamed", superseded, {})
     change("6 retired then accepted", "Deprecated on the base, it cannot change", deprecated, {a: accepted}, with_deprecated)
 
-    def run_in(label: str, expected: int, tree: dict[str, str]) -> None:
+    def run_in(label: str, expected: int, tree: dict[str, str], links: dict[str, str] | None = None, base: bool = False, output: str | None = None) -> None:
         cwd = os.getcwd()
         with tempfile.TemporaryDirectory() as root:
             for path, text in tree.items():
                 Path(root, path).parent.mkdir(parents=True, exist_ok=True)
                 Path(root, path).write_text(text, encoding="utf-8")
+            for link, target in (links or {}).items():
+                Path(root, link).parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.symlink(Path(root, target), Path(root, link), target_is_directory=Path(root, target).is_dir())
+                except OSError:
+                    return  # shortcut: Windows without the symlink privilege skips the case, Linux CI runs it
             os.chdir(root)
             try:
+                if base:
+                    git("init", "-q")
+                    git("-c", "user.name=self-test", "-c", "user.email=self-test", "commit", "-q", "--allow-empty", "-m", "base")
                 with contextlib.redirect_stdout(io.StringIO()) as out:
-                    code = run([])
+                    code = run(["HEAD"] if base else [])
             finally:
                 os.chdir(cwd)
-        if code != expected:
-            failures.append(f"{label}: expected exit {expected}, got {code}: {out.getvalue().strip()}")
+        printed = out.getvalue().strip()
+        if code != expected or (output is not None and printed != output):
+            failures.append(f"{label}: expected exit {expected} {output or ''}, got {code}: {printed}")
 
     def config(**keys: object) -> dict[str, str]:
         return {CONFIG: json.dumps(keys)}
@@ -313,6 +332,15 @@ def self_test() -> int:
     run_in("run statuses without Accepted", 2, config(statuses=["Proposed"]))
     run_in("run status not a word", 2, config(statuses=["Accepted", "Superseded by"]))
     run_in("run bad JSON", 2, {CONFIG: "{"})
+    run_in("run absolute adr_dir", 2, config(adr_dir=str(Path(tempfile.gettempdir(), "docs").resolve())))
+    run_in("run absolute living doc", 2, config(living_docs=[str(Path(tempfile.gettempdir(), "README.md").resolve())]))
+    run_in("run dot-dot inside", 2, config(adr_dir="docs/../docs/adr"))
+    run_in("run dot-dot living doc", 2, config(living_docs=["../README.md"]))
+    run_in("run living doc outside after resolve", 2, config(living_docs=["out/README.md"]), {"out": tempfile.gettempdir()})
+    run_in("run symlink in the ADR folder skipped", 0, {**config(living_docs=["README.md"]), **template, "README.md": "", "bad.txt": "x"},
+           {"docs/adr/0001-link.md": "bad.txt"})
+    run_in("run non-md file skipped", 0, {**config(living_docs=["README.md"]), **template, "README.md": "", "docs/adr/notes.txt": "x"})
+    run_in("run no ADR folder with a base", 0, {}, base=True, output="decisions ok: no docs/adr folder, nothing to check")
 
     for failure in failures:
         print(f"::error::self-test: {failure}")
@@ -338,7 +366,7 @@ def run(args: list[str]) -> int:
     errors: list[str] = []
     if present:
         try:
-            files = {p.name: p.read_text(encoding="utf-8") for p in Path(adr_dir).iterdir()}
+            files = {p.name: p.read_text(encoding="utf-8") for p in Path(adr_dir).iterdir() if p.suffix == ".md" and p.is_file() and not p.is_symlink()}
             living = {doc: Path(doc).read_text(encoding="utf-8") for doc in config["living_docs"]}
         except (OSError, UnicodeDecodeError) as e:
             print(f"::error::cannot read the ADRs or the living docs: {e}")
@@ -355,7 +383,7 @@ def run(args: list[str]) -> int:
     if errors:
         return 1
     found = f"{len(files) - 1} ADR(s)" if present else f"no {adr_dir} folder, nothing to check"
-    print(f"decisions ok: {found}" + (", and the base ones are kept" if args else ""))
+    print(f"decisions ok: {found}" + (", and the base ones are kept" if args and present else ""))
     return 0
 
 
