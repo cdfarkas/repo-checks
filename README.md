@@ -58,7 +58,8 @@ the defaults:
 {
   "adr_dir": "docs/adr",
   "living_docs": ["CLAUDE.md", "README.md", "agents/README.md", "docs/how-these-skills-are-built.md"],
-  "statuses": ["Proposed", "Accepted", "Superseded"]
+  "statuses": ["Proposed", "Accepted", "Superseded"],
+  "legacy_before": 0
 }
 ```
 
@@ -69,6 +70,13 @@ the defaults:
 - `statuses`: must hold `Accepted`. Any word besides the three above, such as `Deprecated`, is a
   retired status written `Deprecated (YYYY-MM-DD).`: it is not cited in living docs and, once on
   the base branch, does not change.
+- `legacy_before`: for a repository whose older ADRs predate these rules, the number of its first
+  ADR that follows them (0, the default, means none is legacy). The ADRs numbered below it are
+  skipped: their status, title and sections are not checked, they need not be cited, and a living
+  doc may cite them whatever their status. The numbers from `legacy_before` up run without gaps,
+  and ADR `legacy_before - 1` must exist. On a pull request a legacy ADR is still never deleted or
+  renamed, only its Status section may change, and no new file may take a number below
+  `legacy_before`. The success line says how many ADRs were skipped as legacy.
 
 A typical repository needs only its own list, for example
 `{"living_docs": ["README.md", "docs/architecture.md"]}`.
